@@ -1,0 +1,1 @@
+# Keep data directory tracked; database files (.db, .json) are ignored.

@@ -1,0 +1,162 @@
+name: Backend CI/CD & VM Deployment
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'backend/**'
+      - '.github/workflows/deploy.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'backend/**'
+  workflow_dispatch:
+
+jobs:
+  test-and-build:
+    name: 🧪 Run Tests & Build Binary
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache-dependency-path: backend/go.sum
+
+      - name: Verify Go Dependencies
+        working-directory: backend
+        run: go mod verify
+
+      - name: Run Backend Unit & Integration Tests
+        working-directory: backend
+        run: go test -v -count=1 ./...
+
+      - name: Build Static Production Binary
+        working-directory: backend
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o server cmd/server/main.go
+
+      - name: Upload Binary Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-linux-amd64
+          path: backend/server
+          retention-days: 7
+
+  deploy:
+    name: 🚀 Deploy to VM Instance
+    needs: test-and-build
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Deploy via SSH to VM Instance
+        uses: appleboy/ssh-action@v1.0.3
+        # Requires repository secrets: VM_HOST, VM_USER, VM_SSH_KEY
+        if: "${{ env.VM_HOST != '' }}"
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+        with:
+          host: ${{ secrets.VM_HOST }}
+          username: ${{ secrets.VM_USER || 'ubuntu' }}
+          key: ${{ secrets.VM_SSH_KEY }}
+          port: ${{ secrets.VM_PORT || 22 }}
+          script: |
+            #!/bin/bash
+            set -e
+            export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/snap/bin:$PATH"
+
+            echo "=================================================="
+            echo "📥 Starting deployment on VM: ${{ secrets.VM_HOST }}"
+            echo "=================================================="
+
+            DEPLOY_DIR="/opt/social-backend"
+            sudo mkdir -p $DEPLOY_DIR
+            sudo chown -R $USER:$USER $DEPLOY_DIR
+            git config --global --add safe.directory $DEPLOY_DIR || true
+            cd $DEPLOY_DIR
+
+            # Clone or fetch latest code (authenticating with ephemeral GITHUB_TOKEN for private repo)
+            if [ ! -d ".git" ]; then
+              echo "📦 Initializing repository in $DEPLOY_DIR..."
+              git init -b main
+              git remote add origin https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git || git remote set-url origin https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git
+              git fetch origin main
+              git checkout -f -B main origin/main
+            else
+              echo "🔄 Pulling latest changes from origin/main..."
+              git remote set-url origin https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git
+              git fetch origin main
+              git reset --hard origin/main
+            fi
+
+            mkdir -p $DEPLOY_DIR/backend/data
+            cd $DEPLOY_DIR/backend
+
+            # Ensure Docker is installed
+            if ! command -v docker > /dev/null 2>&1; then
+              echo "📦 Docker not found. Installing Docker engine and compose plugin..."
+              curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
+              sudo sh /tmp/get-docker.sh
+              sudo usermod -aG docker $USER || true
+              sudo apt-get update && sudo apt-get install -y docker-compose-plugin || true
+            fi
+
+            # Determine Compose command (handle v2 plugin, v1 standalone, or sudo fallback)
+            if docker compose version > /dev/null 2>&1; then
+              COMPOSE="docker compose"
+            elif command -v docker-compose > /dev/null 2>&1; then
+              COMPOSE="docker-compose"
+            elif sudo docker compose version > /dev/null 2>&1; then
+              COMPOSE="sudo docker compose"
+            elif sudo command -v docker-compose > /dev/null 2>&1; then
+              COMPOSE="sudo docker-compose"
+            else
+              echo "📦 Installing docker-compose-plugin..."
+              sudo apt-get update && sudo apt-get install -y docker-compose-plugin || true
+              COMPOSE="sudo docker compose"
+            fi
+
+            # If user does not have permission to docker socket, use sudo
+            if ! docker info > /dev/null 2>&1; then
+              if sudo docker info > /dev/null 2>&1; then
+                if [[ "$COMPOSE" != sudo* ]]; then
+                  COMPOSE="sudo $COMPOSE"
+                fi
+              fi
+            fi
+
+            echo "🐳 Starting application with: $COMPOSE"
+            $COMPOSE down || true
+            $COMPOSE up -d --build
+
+            # Health verification loop (wait up to 45 seconds for build & start)
+            echo "🩺 Probing backend health check at http://localhost:8080/api/health..."
+            MAX_RETRIES=15
+            COUNT=0
+            until curl -s -f http://localhost:8080/api/health > /dev/null 2>&1; do
+              COUNT=$((COUNT + 1))
+              if [ $COUNT -ge $MAX_RETRIES ]; then
+                echo "❌ Health check failed after $MAX_RETRIES attempts!"
+                echo "📋 Container status & logs:"
+                $COMPOSE ps || true
+                $COMPOSE logs --tail=60 || true
+                exit 1
+              fi
+              echo "⏳ Waiting for service to become healthy ($COUNT/$MAX_RETRIES)..."
+              sleep 3
+            done
+
+            echo "🎉 Backend is healthy and responding!"
+            curl -s http://localhost:8080/api/health
+            echo ""
+            echo "=================================================="
+            echo "✅ Deployment completed successfully!"
+            echo "=================================================="

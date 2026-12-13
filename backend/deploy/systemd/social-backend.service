@@ -1,0 +1,20 @@
+[Unit]
+Description=Social Media Go Backend Service
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/social-backend
+ExecStart=/opt/social-backend/server
+Restart=always
+RestartSec=5s
+Environment=PORT=8080
+Environment=DB_PATH=/opt/social-backend/data/social.db
+
+# Security sandboxing
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
